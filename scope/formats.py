@@ -1,3 +1,4 @@
+import concurrent.futures
 import io
 import struct
 import time
@@ -122,6 +123,8 @@ class Video:
         return self.ext
 
     def valid(self, x):
+        if isinstance(x, VideoStream):
+            return x.ext == self.ext
         return (
             isinstance(x, np.ndarray)
             and x.dtype == np.uint8
@@ -144,6 +147,8 @@ class Video:
     def encode(self, value):
         import av
 
+        if isinstance(value, VideoStream):
+            return value.close()
         if value.shape[-1] == 1:
             value = value.repeat(3, -1)
         T, H, W, _ = value.shape
@@ -174,6 +179,60 @@ class Video:
 
     def length(self, path):
         return files_length(path)
+
+
+class VideoStream:
+    def __init__(self, fps, ext='mp4', codec='h264'):
+        import av
+
+        self.ext = ext
+        self.buffer = io.BytesIO()
+        self.output = av.open(self.buffer, mode='w', format=ext)
+        self.stream = self.output.add_stream(codec, rate=fps)
+        self.stream.pix_fmt = 'yuv420p'
+        self.worker = concurrent.futures.ThreadPoolExecutor(1, 'scope_video')
+        self.frames = 0
+        self.error = None
+        self.result = None
+
+    def add(self, frame):
+        assert self.result is None, 'Video stream is already closed.'
+        assert frame.dtype == np.uint8, frame.dtype
+        assert frame.ndim == 3 and frame.shape[-1] in (1, 3), frame.shape
+        if self.error:
+            raise self.error
+        self.worker.submit(self._encode, frame)
+
+    def close(self):
+        if self.result is None:
+            self.result = self.worker.submit(self._finish).result()
+            self.worker.shutdown()
+        return self.result
+
+    def _encode(self, frame):
+        import av
+
+        if self.error:
+            return
+        try:
+            if frame.shape[-1] == 1:
+                frame = frame.repeat(3, -1)
+            if not self.frames:
+                self.stream.height, self.stream.width = frame.shape[:2]
+            image = av.VideoFrame.from_ndarray(frame, format='rgb24')
+            image.pts = self.frames
+            self.frames += 1
+            self.output.mux(self.stream.encode(image))
+        except Exception as e:
+            self.error = e
+
+    def _finish(self):
+        if self.error:
+            raise self.error
+        assert self.frames, 'Video stream has no frames.'
+        self.output.mux(self.stream.encode(None))
+        self.output.close()
+        return self.buffer.getvalue()
 
 
 class MediapyVideo:
